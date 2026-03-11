@@ -1,7 +1,10 @@
 export type ChatAttachment = {
   id: string;
+  kind: "image" | "file";
   dataUrl: string;
+  fileName: string;
   mimeType: string;
+  sizeBytes: number;
 };
 
 export type ChatQueueItem = {

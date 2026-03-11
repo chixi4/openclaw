@@ -220,6 +220,78 @@ describe("agent event handler", () => {
     nowSpy?.mockRestore();
   });
 
+  it("keeps mediaUrls on the final chat payload even when no visible text remains", () => {
+    const { broadcast, nodeSendToSession, chatRunState, handler, nowSpy } = createHarness({
+      now: 2_050,
+    });
+    chatRunState.registry.add("run-media", {
+      sessionKey: "session-media",
+      clientRunId: "client-media",
+    });
+
+    handler({
+      runId: "run-media",
+      seq: 1,
+      stream: "assistant",
+      ts: Date.now(),
+      data: {
+        text: "MEDIA",
+        mediaUrls: ["/workspace/outbox/final-report.pdf"],
+      },
+    });
+    emitLifecycleEnd(handler, "run-media");
+
+    const payload = expectSingleFinalChatPayload(broadcast) as {
+      message?: { mediaUrls?: string[]; content?: Array<{ text?: string }> };
+    };
+    expect(payload.message?.mediaUrls).toEqual(["/workspace/outbox/final-report.pdf"]);
+    expect(payload.message?.content).toEqual([]);
+    expect(sessionChatCalls(nodeSendToSession)).toHaveLength(1);
+    nowSpy?.mockRestore();
+  });
+
+  it("promotes tool result media paths to the final chat payload when assistant ends with bare MEDIA", () => {
+    const { broadcast, nodeSendToSession, chatRunState, handler, nowSpy } = createHarness({
+      now: 2_075,
+    });
+    chatRunState.registry.add("run-tool-media", {
+      sessionKey: "session-tool-media",
+      clientRunId: "client-tool-media",
+    });
+
+    handler({
+      runId: "run-tool-media",
+      seq: 1,
+      stream: "tool",
+      ts: Date.now(),
+      data: {
+        phase: "result",
+        name: "exec",
+        toolCallId: "tool-1",
+        isError: false,
+        result: {
+          content: [{ type: "text", text: "MEDIA:/workspace/outbox/tool-screenshot.png" }],
+        },
+      },
+    });
+    handler({
+      runId: "run-tool-media",
+      seq: 2,
+      stream: "assistant",
+      ts: Date.now(),
+      data: { text: "MEDIA" },
+    });
+    emitLifecycleEnd(handler, "run-tool-media", 3);
+
+    const payload = expectSingleFinalChatPayload(broadcast) as {
+      message?: { mediaUrls?: string[]; content?: Array<{ text?: string }> };
+    };
+    expect(payload.message?.mediaUrls).toEqual(["/workspace/outbox/tool-screenshot.png"]);
+    expect(payload.message?.content).toEqual([]);
+    expect(sessionChatCalls(nodeSendToSession)).toHaveLength(1);
+    nowSpy?.mockRestore();
+  });
+
   it("suppresses NO_REPLY lead fragments and does not leak NO in final chat message", () => {
     const { broadcast, nodeSendToSession, chatRunState, handler, nowSpy } = createHarness({
       now: 2_100,

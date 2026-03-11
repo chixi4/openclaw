@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   buildMessageWithAttachments,
   type ChatAttachment,
+  partitionChatAttachments,
   parseMessageWithAttachments,
 } from "./chat-attachments.js";
 
@@ -176,5 +177,29 @@ describe("shared attachment validation", () => {
     } finally {
       fromSpy.mockRestore();
     }
+  });
+});
+
+describe("partitionChatAttachments", () => {
+  it("separates image and non-image attachments", () => {
+    const result = partitionChatAttachments([
+      {
+        type: "image",
+        mimeType: "image/png",
+        fileName: "dot.png",
+        content: PNG_1x1,
+      },
+      {
+        type: "file",
+        mimeType: "application/pdf",
+        fileName: "notes.pdf",
+        content: Buffer.from("%PDF-1.4").toString("base64"),
+      },
+    ]);
+
+    expect(result.images).toHaveLength(1);
+    expect(result.files).toHaveLength(1);
+    expect(result.images[0]?.fileName).toBe("dot.png");
+    expect(result.files[0]?.fileName).toBe("notes.pdf");
   });
 });

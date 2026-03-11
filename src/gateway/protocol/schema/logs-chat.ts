@@ -66,6 +66,14 @@ export const ChatAbortParamsSchema = Type.Object(
   { additionalProperties: false },
 );
 
+export const ChatMediaDownloadParamsSchema = Type.Object(
+  {
+    sessionKey: NonEmptyString,
+    mediaUrl: NonEmptyString,
+  },
+  { additionalProperties: false },
+);
+
 export const ChatInjectParamsSchema = Type.Object(
   {
     sessionKey: NonEmptyString,

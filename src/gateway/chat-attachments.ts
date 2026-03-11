@@ -8,6 +8,33 @@ export type ChatAttachment = {
   content?: unknown;
 };
 
+export function isImageChatAttachment(att: ChatAttachment | undefined): boolean {
+  if (!att || typeof att !== "object") {
+    return false;
+  }
+  const type = typeof att.type === "string" ? att.type.trim().toLowerCase() : "";
+  if (type === "image") {
+    return true;
+  }
+  return isImageMime(normalizeMime(att.mimeType));
+}
+
+export function partitionChatAttachments(attachments: ChatAttachment[] | undefined): {
+  images: ChatAttachment[];
+  files: ChatAttachment[];
+} {
+  const imageAttachments: ChatAttachment[] = [];
+  const fileAttachments: ChatAttachment[] = [];
+  for (const attachment of attachments ?? []) {
+    if (isImageChatAttachment(attachment)) {
+      imageAttachments.push(attachment);
+      continue;
+    }
+    fileAttachments.push(attachment);
+  }
+  return { images: imageAttachments, files: fileAttachments };
+}
+
 export type ChatImageContent = {
   type: "image";
   data: string;

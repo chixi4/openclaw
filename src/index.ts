@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { EnvHttpProxyAgent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import { getReplyFromConfig } from "./auto-reply/reply.js";
 import { applyTemplate } from "./auto-reply/templating.js";
 import { monitorWebChannel } from "./channel-web.js";
@@ -33,8 +34,36 @@ import { enableConsoleCapture } from "./logging.js";
 import { runCommandWithTimeout, runExec } from "./process/exec.js";
 import { assertWebChannel, normalizeE164, toWhatsappJid } from "./utils.js";
 
+function enableEnvProxyDispatcher(): void {
+  const proxyUrl =
+    process.env.HTTPS_PROXY ||
+    process.env.HTTP_PROXY ||
+    process.env.https_proxy ||
+    process.env.http_proxy;
+  if (!proxyUrl?.trim()) {
+    return;
+  }
+
+  try {
+    const current = getGlobalDispatcher();
+    const ctorName = (current as { constructor?: { name?: string } })?.constructor?.name;
+    if (typeof ctorName === "string" && ctorName.includes("EnvHttpProxyAgent")) {
+      return;
+    }
+  } catch {
+    // Best-effort only.
+  }
+
+  try {
+    setGlobalDispatcher(new EnvHttpProxyAgent());
+  } catch {
+    // Best-effort only.
+  }
+}
+
 loadDotEnv({ quiet: true });
 normalizeEnv();
+enableEnvProxyDispatcher();
 ensureOpenClawCliOnPath();
 
 // Capture all console output into structured logs while keeping stdout/stderr behavior.

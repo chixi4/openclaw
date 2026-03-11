@@ -130,7 +130,7 @@ describe("loadSettings default gateway URL derivation", () => {
       lastActiveSessionKey: "agent",
       theme: "system",
       chatFocusMode: false,
-      chatShowThinking: true,
+      chatShowThinking: false,
       splitRatio: 0.6,
       navCollapsed: false,
       navGroupsCollapsed: {},

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { CURRENT_SESSION_VERSION } from "@mariozechner/pi-coding-agent";
-import { resolveSessionAgentId } from "../../agents/agent-scope.js";
+import { resolveAgentWorkspaceDir, resolveSessionAgentId } from "../../agents/agent-scope.js";
 import { resolveThinkingDefault } from "../../agents/model-selection.js";
 import { resolveAgentTimeoutMs } from "../../agents/timeout.js";
 import { dispatchInboundMessage } from "../../auto-reply/dispatch.js";
@@ -31,7 +31,11 @@ import {
   isChatStopCommandText,
   resolveChatRunExpiresAtMs,
 } from "../chat-abort.js";
-import { type ChatImageContent, parseMessageWithAttachments } from "../chat-attachments.js";
+import {
+  type ChatImageContent,
+  partitionChatAttachments,
+  parseMessageWithAttachments,
+} from "../chat-attachments.js";
 import { stripEnvelopeFromMessage, stripEnvelopeFromMessages } from "../chat-sanitize.js";
 import {
   GATEWAY_CLIENT_CAPS,
@@ -45,6 +49,7 @@ import {
   formatValidationErrors,
   validateChatAbortParams,
   validateChatHistoryParams,
+  validateChatMediaDownloadParams,
   validateChatInjectParams,
   validateChatSendParams,
 } from "../protocol/index.js";
@@ -60,7 +65,9 @@ import { formatForLog } from "../ws-log.js";
 import { injectTimestamp, timestampOptsFromConfig } from "./agent-timestamp.js";
 import { setGatewayDedupeEntry } from "./agent-wait-dedupe.js";
 import { normalizeRpcAttachmentsToChatAttachments } from "./attachment-normalize.js";
+import { readChatMediaDownload } from "./chat-media-download.js";
 import { appendInjectedAssistantMessageToTranscript } from "./chat-transcript-inject.js";
+import { materializeChatUploads } from "./chat-upload-files.js";
 import type {
   GatewayRequestContext,
   GatewayRequestHandlerOptions,
@@ -545,6 +552,7 @@ function transcriptHasIdempotencyKey(transcriptPath: string, idempotencyKey: str
 
 function appendAssistantTranscriptMessage(params: {
   message: string;
+  mediaUrls?: string[];
   label?: string;
   sessionId: string;
   storePath: string | undefined;
@@ -588,6 +596,7 @@ function appendAssistantTranscriptMessage(params: {
   return appendInjectedAssistantMessageToTranscript({
     transcriptPath,
     message: params.message,
+    mediaUrls: params.mediaUrls,
     label: params.label,
     idempotencyKey: params.idempotencyKey,
     abortMeta: params.abortMeta,
@@ -802,6 +811,32 @@ export const chatHandlers: GatewayRequestHandlers = {
       verboseLevel,
     });
   },
+  "chat.media.download": async ({ params, respond }) => {
+    if (!validateChatMediaDownloadParams(params)) {
+      respond(
+        false,
+        undefined,
+        errorShape(
+          ErrorCodes.INVALID_REQUEST,
+          `invalid chat.media.download params: ${formatValidationErrors(validateChatMediaDownloadParams.errors)}`,
+        ),
+      );
+      return;
+    }
+
+    const p = params as { mediaUrl: string; sessionKey: string };
+    try {
+      respond(
+        true,
+        await readChatMediaDownload({
+          mediaUrl: p.mediaUrl,
+          sessionKey: p.sessionKey,
+        }),
+      );
+    } catch (err) {
+      respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, String(err)));
+    }
+  },
   "chat.abort": ({ params, respond, context }) => {
     if (!validateChatAbortParams(params)) {
       respond(
@@ -931,6 +966,7 @@ export const chatHandlers: GatewayRequestHandlers = {
     const systemProvenanceReceipt = systemReceiptResult.receipt;
     const stopCommand = isChatStopCommandText(inboundMessage);
     const normalizedAttachments = normalizeRpcAttachmentsToChatAttachments(p.attachments);
+    const attachmentGroups = partitionChatAttachments(normalizedAttachments);
     const rawMessage = inboundMessage.trim();
     if (!rawMessage && normalizedAttachments.length === 0) {
       respond(
@@ -942,9 +978,9 @@ export const chatHandlers: GatewayRequestHandlers = {
     }
     let parsedMessage = inboundMessage;
     let parsedImages: ChatImageContent[] = [];
-    if (normalizedAttachments.length > 0) {
+    if (attachmentGroups.images.length > 0) {
       try {
-        const parsed = await parseMessageWithAttachments(inboundMessage, normalizedAttachments, {
+        const parsed = await parseMessageWithAttachments(inboundMessage, attachmentGroups.images, {
           maxBytes: 5_000_000,
           log: context.logGateway,
         });
@@ -957,6 +993,11 @@ export const chatHandlers: GatewayRequestHandlers = {
     }
     const rawSessionKey = p.sessionKey;
     const { cfg, entry, canonicalKey: sessionKey } = loadSessionEntry(rawSessionKey);
+    const agentId = resolveSessionAgentId({
+      sessionKey,
+      config: cfg,
+    });
+    const workspaceDir = resolveAgentWorkspaceDir(cfg, agentId);
     const timeoutMs = resolveAgentTimeoutMs({
       cfg,
       overrideMs: p.timeoutMs,
@@ -1010,6 +1051,11 @@ export const chatHandlers: GatewayRequestHandlers = {
     }
 
     try {
+      const uploadedFiles = await materializeChatUploads({
+        attachments: attachmentGroups.files,
+        uploadId: clientRunId,
+        workspaceDir,
+      });
       const abortController = new AbortController();
       context.chatAbortControllers.set(clientRunId, {
         controller: abortController,
@@ -1029,9 +1075,9 @@ export const chatHandlers: GatewayRequestHandlers = {
         p.thinking && trimmedMessage && !trimmedMessage.startsWith("/"),
       );
       const commandBody = injectThinking ? `/think ${p.thinking} ${parsedMessage}` : parsedMessage;
-      const messageForAgent = systemProvenanceReceipt
-        ? [systemProvenanceReceipt, parsedMessage].filter(Boolean).join("\n\n")
-        : parsedMessage;
+      const messageForAgent = [systemProvenanceReceipt, uploadedFiles?.agentNote, parsedMessage]
+        .filter(Boolean)
+        .join("\n\n");
       const clientInfo = client?.connect?.client;
       const {
         originatingChannel,
@@ -1076,16 +1122,13 @@ export const chatHandlers: GatewayRequestHandlers = {
         GatewayClientScopes: client?.connect?.scopes,
       };
 
-      const agentId = resolveSessionAgentId({
-        sessionKey,
-        config: cfg,
-      });
       const { onModelSelected, ...prefixOptions } = createReplyPrefixOptions({
         cfg,
         agentId,
         channel: INTERNAL_MESSAGE_CHANNEL,
       });
       const finalReplyParts: string[] = [];
+      const finalReplyMediaUrls: string[] = [];
       const dispatcher = createReplyDispatcher({
         ...prefixOptions,
         onError: (err) => {
@@ -1094,6 +1137,14 @@ export const chatHandlers: GatewayRequestHandlers = {
         deliver: async (payload, info) => {
           if (info.kind !== "final") {
             return;
+          }
+          const mediaUrls = payload.mediaUrls?.length
+            ? payload.mediaUrls
+            : payload.mediaUrl
+              ? [payload.mediaUrl]
+              : [];
+          if (mediaUrls.length > 0) {
+            finalReplyMediaUrls.push(...mediaUrls);
           }
           const text = payload.text?.trim() ?? "";
           if (!text) {
@@ -1141,13 +1192,17 @@ export const chatHandlers: GatewayRequestHandlers = {
               .filter(Boolean)
               .join("\n\n")
               .trim();
+            const combinedMediaUrls = [
+              ...new Set(finalReplyMediaUrls.map((value) => value.trim())),
+            ].filter(Boolean);
             let message: Record<string, unknown> | undefined;
-            if (combinedReply) {
+            if (combinedReply || combinedMediaUrls.length > 0) {
               const { storePath: latestStorePath, entry: latestEntry } =
                 loadSessionEntry(sessionKey);
               const sessionId = latestEntry?.sessionId ?? entry?.sessionId ?? clientRunId;
               const appended = appendAssistantTranscriptMessage({
                 message: combinedReply,
+                mediaUrls: combinedMediaUrls,
                 sessionId,
                 storePath: latestStorePath,
                 sessionFile: latestEntry?.sessionFile,
@@ -1164,6 +1219,7 @@ export const chatHandlers: GatewayRequestHandlers = {
                 message = {
                   role: "assistant",
                   content: [{ type: "text", text: combinedReply }],
+                  ...(combinedMediaUrls.length > 0 ? { mediaUrls: combinedMediaUrls } : {}),
                   timestamp: now,
                   // Keep this compatible with Pi stopReason enums even though this message isn't
                   // persisted to the transcript due to the append failure.

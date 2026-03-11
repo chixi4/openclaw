@@ -79,6 +79,7 @@ const METHOD_SCOPE_GROUPS: Record<OperatorScope, readonly string[]> = {
     "node.list",
     "node.describe",
     "chat.history",
+    "chat.media.download",
     "config.get",
     "config.schema.lookup",
     "talk.config",

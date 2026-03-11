@@ -496,6 +496,117 @@ describe("gateway server chat", () => {
     ]);
   });
 
+  test("chat.send materializes uploaded files into the workspace before the agent runs", async () => {
+    const workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-chat-upload-"));
+    const replySpy = vi.mocked(getReplyFromConfig);
+    replySpy.mockClear();
+    const replyCalls = replySpy.mock.calls as unknown[][];
+    const callsBefore = replyCalls.length;
+    testState.agentConfig = { workspace: workspaceDir };
+
+    try {
+      await withMainSessionStore(async () => {
+        const res = await rpcReq(ws, "chat.send", {
+          sessionKey: "main",
+          message: "summarize this file",
+          idempotencyKey: "idem-file-upload",
+          attachments: [
+            {
+              type: "file",
+              mimeType: "text/plain",
+              fileName: "notes.txt",
+              content: "aGVsbG8=",
+            },
+          ],
+        });
+        expect(res.ok).toBe(true);
+      });
+
+      await waitFor(() => replyCalls.length > callsBefore, 800);
+      const ctx = replyCalls.at(-1)?.[0] as { Body?: string } | undefined;
+      expect(ctx?.Body).toContain("Upload directory: inbox/uploads/idem-file-upload");
+      expect(ctx?.Body).toContain("inbox/uploads/idem-file-upload/notes.txt");
+      expect(
+        await fs.readFile(
+          path.join(workspaceDir, "inbox", "uploads", "idem-file-upload", "notes.txt"),
+          "utf-8",
+        ),
+      ).toBe("hello");
+    } finally {
+      testState.agentConfig = undefined;
+      await fs.rm(workspaceDir, { recursive: true, force: true });
+    }
+  });
+
+  test("chat.send does not duplicate image attachments into workspace uploads", async () => {
+    const workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-chat-upload-image-"));
+    const replySpy = vi.mocked(getReplyFromConfig);
+    replySpy.mockClear();
+    const replyCalls = replySpy.mock.calls as unknown[][];
+    const callsBefore = replyCalls.length;
+    testState.agentConfig = { workspace: workspaceDir };
+
+    try {
+      await withMainSessionStore(async () => {
+        const res = await rpcReq(ws, "chat.send", {
+          sessionKey: "main",
+          message: "describe this image",
+          idempotencyKey: "idem-image-upload",
+          attachments: [
+            {
+              type: "image",
+              mimeType: "image/png",
+              fileName: "dot.png",
+              content:
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/woAAn8B9FD5fHAAAAAASUVORK5CYII=",
+            },
+          ],
+        });
+        expect(res.ok).toBe(true);
+      });
+
+      await waitFor(() => replyCalls.length > callsBefore, 800);
+      const ctx = replyCalls.at(-1)?.[0] as { Body?: string } | undefined;
+      expect(ctx?.Body ?? "").not.toContain("Upload directory:");
+      await expect(
+        fs.stat(path.join(workspaceDir, "inbox", "uploads", "idem-image-upload")),
+      ).rejects.toThrow();
+    } finally {
+      testState.agentConfig = undefined;
+      await fs.rm(workspaceDir, { recursive: true, force: true });
+    }
+  });
+
+  test("chat.media.download returns workspace files as base64 payloads", async () => {
+    const workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-chat-download-"));
+    testState.agentConfig = { workspace: workspaceDir };
+
+    try {
+      await fs.mkdir(path.join(workspaceDir, "outbox"), { recursive: true });
+      await fs.writeFile(path.join(workspaceDir, "outbox", "hello.txt"), "download me", "utf-8");
+
+      await withMainSessionStore(async () => {
+        const res = await rpcReq<{
+          content?: string;
+          fileName?: string;
+          mimeType?: string;
+        }>(ws, "chat.media.download", {
+          sessionKey: "main",
+          mediaUrl: "./outbox/hello.txt",
+        });
+        expect(res.ok).toBe(true);
+        expect(res.payload?.fileName).toBe("hello.txt");
+        expect(res.payload?.mimeType).toBe("text/plain");
+        expect(Buffer.from(res.payload?.content ?? "", "base64").toString("utf-8")).toBe(
+          "download me",
+        );
+      });
+    } finally {
+      testState.agentConfig = undefined;
+      await fs.rm(workspaceDir, { recursive: true, force: true });
+    }
+  });
+
   test("agent.wait resolves chat.send runs that finish without lifecycle events", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-gw-"));
     try {

@@ -11,6 +11,7 @@ import {
   extractThinkingCached,
   formatReasoningMarkdown,
 } from "./message-extract.ts";
+import { extractDisplayTextAndFiles, type MessageFileAttachment } from "./message-media.ts";
 import { isToolResultMessage, normalizeRoleForGrouping } from "./message-normalizer.ts";
 import { extractToolCards, renderToolCardSidebar } from "./tool-cards.ts";
 
@@ -74,6 +75,7 @@ export function renderReadingIndicatorGroup(assistant?: AssistantIdentity) {
 export function renderStreamingGroup(
   text: string,
   startedAt: number,
+  onDownloadAttachment?: (mediaUrl: string) => void,
   onOpenSidebar?: (content: string) => void,
   assistant?: AssistantIdentity,
 ) {
@@ -94,6 +96,7 @@ export function renderStreamingGroup(
             timestamp: startedAt,
           },
           { isStreaming: true, showReasoning: false },
+          onDownloadAttachment,
           onOpenSidebar,
         )}
         <div class="chat-group-footer">
@@ -108,6 +111,7 @@ export function renderStreamingGroup(
 export function renderMessageGroup(
   group: MessageGroup,
   opts: {
+    onDownloadAttachment?: (mediaUrl: string) => void;
     onOpenSidebar?: (content: string) => void;
     showReasoning: boolean;
     assistantName?: string;
@@ -144,6 +148,7 @@ export function renderMessageGroup(
               isStreaming: group.isStreaming && index === group.messages.length - 1,
               showReasoning: opts.showReasoning,
             },
+            opts.onDownloadAttachment,
             opts.onOpenSidebar,
           ),
         )}
@@ -222,9 +227,45 @@ function renderMessageImages(images: ImageBlock[]) {
   `;
 }
 
+function renderMessageFiles(
+  files: MessageFileAttachment[],
+  onDownloadAttachment?: (mediaUrl: string) => void,
+) {
+  if (files.length === 0) {
+    return nothing;
+  }
+
+  return html`
+    <div class="chat-message-files">
+      ${files.map(
+        (file) => html`
+          <button
+            class="chat-message-file"
+            type="button"
+            ?disabled=${!file.mediaUrl || !onDownloadAttachment}
+            title=${file.mediaUrl ?? file.fileName}
+            @click=${() => file.mediaUrl && onDownloadAttachment?.(file.mediaUrl)}
+          >
+            <span class="chat-message-file__icon"> ${file.mediaUrl ? "↓" : "•"} </span>
+            <span class="chat-message-file__body">
+              <span class="chat-message-file__name">${file.fileName}</span>
+              ${
+                file.sizeBytes
+                  ? html`<span class="chat-message-file__meta">${file.sizeBytes} bytes</span>`
+                  : nothing
+              }
+            </span>
+          </button>
+        `,
+      )}
+    </div>
+  `;
+}
+
 function renderGroupedMessage(
   message: unknown,
   opts: { isStreaming: boolean; showReasoning: boolean },
+  onDownloadAttachment?: (mediaUrl: string) => void,
   onOpenSidebar?: (content: string) => void,
 ) {
   const m = message as Record<string, unknown>;
@@ -242,9 +283,12 @@ function renderGroupedMessage(
   const hasImages = images.length > 0;
 
   const extractedText = extractTextCached(message);
+  const display = extractDisplayTextAndFiles(message, extractedText);
+  const files = display.files;
+  const hasFiles = files.length > 0;
   const extractedThinking =
     opts.showReasoning && role === "assistant" ? extractThinkingCached(message) : null;
-  const markdownBase = extractedText?.trim() ? extractedText : null;
+  const markdownBase = display.text?.trim() ? display.text : null;
   const reasoningMarkdown = extractedThinking ? formatReasoningMarkdown(extractedThinking) : null;
   const markdown = markdownBase;
   const canCopyMarkdown = role === "assistant" && Boolean(markdown?.trim());
@@ -262,7 +306,7 @@ function renderGroupedMessage(
     return html`${toolCards.map((card) => renderToolCardSidebar(card, onOpenSidebar))}`;
   }
 
-  if (!markdown && !hasToolCards && !hasImages) {
+  if (!markdown && !hasToolCards && !hasImages && !hasFiles) {
     return nothing;
   }
 
@@ -270,6 +314,7 @@ function renderGroupedMessage(
     <div class="${bubbleClasses}">
       ${canCopyMarkdown ? renderCopyAsMarkdownButton(markdown!) : nothing}
       ${renderMessageImages(images)}
+      ${renderMessageFiles(files, onDownloadAttachment)}
       ${
         reasoningMarkdown
           ? html`<div class="chat-thinking">${unsafeHTML(

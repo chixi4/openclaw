@@ -1,5 +1,6 @@
 import { resetToolStream } from "../app-tool-stream.ts";
 import { extractText } from "../chat/message-extract.ts";
+import { triggerBase64FileDownload } from "../download.ts";
 import type { GatewayBrowserClient } from "../gateway.ts";
 import type { ChatAttachment } from "../ui-types.ts";
 import { generateUUID } from "../uuid.ts";
@@ -100,6 +101,10 @@ function dataUrlToBase64(dataUrl: string): { content: string; mimeType: string }
   return { mimeType: match[1], content: match[2] };
 }
 
+function isImageAttachment(att: ChatAttachment): boolean {
+  return att.mimeType.startsWith("image/");
+}
+
 type AssistantMessageNormalizationOptions = {
   roleRequirement: "required" | "optional";
   roleCaseSensitive?: boolean;
@@ -166,16 +171,32 @@ export async function sendChatMessage(
   const now = Date.now();
 
   // Build user message content blocks
-  const contentBlocks: Array<{ type: string; text?: string; source?: unknown }> = [];
+  const contentBlocks: Array<{
+    type: string;
+    fileName?: string;
+    mimeType?: string;
+    sizeBytes?: number;
+    text?: string;
+    source?: unknown;
+  }> = [];
   if (msg) {
     contentBlocks.push({ type: "text", text: msg });
   }
   // Add image previews to the message for display
   if (hasAttachments) {
     for (const att of attachments) {
+      if (isImageAttachment(att)) {
+        contentBlocks.push({
+          type: "image",
+          source: { type: "base64", media_type: att.mimeType, data: att.dataUrl },
+        });
+        continue;
+      }
       contentBlocks.push({
-        type: "image",
-        source: { type: "base64", media_type: att.mimeType, data: att.dataUrl },
+        type: "file",
+        fileName: att.fileName,
+        mimeType: att.mimeType,
+        sizeBytes: att.sizeBytes,
       });
     }
   }
@@ -205,8 +226,9 @@ export async function sendChatMessage(
             return null;
           }
           return {
-            type: "image",
+            type: isImageAttachment(att) ? "image" : "file",
             mimeType: parsed.mimeType,
+            fileName: att.fileName,
             content: parsed.content,
           };
         })
@@ -252,6 +274,27 @@ export async function abortChatRun(state: ChatState): Promise<boolean> {
       "chat.abort",
       runId ? { sessionKey: state.sessionKey, runId } : { sessionKey: state.sessionKey },
     );
+    return true;
+  } catch (err) {
+    state.lastError = String(err);
+    return false;
+  }
+}
+
+export async function downloadChatAttachment(state: ChatState, mediaUrl: string): Promise<boolean> {
+  if (!state.client || !state.connected) {
+    return false;
+  }
+  try {
+    const result = await state.client.request<{
+      content: string;
+      fileName: string;
+      mimeType: string;
+    }>("chat.media.download", {
+      sessionKey: state.sessionKey,
+      mediaUrl,
+    });
+    triggerBase64FileDownload(result);
     return true;
   } catch (err) {
     state.lastError = String(err);

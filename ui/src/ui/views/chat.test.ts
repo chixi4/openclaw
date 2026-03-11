@@ -204,6 +204,37 @@ describe("chat view", () => {
     expect(container.textContent).not.toContain("New session");
   });
 
+  it("renders downloadable files from assistant workspace paths", () => {
+    const container = document.createElement("div");
+    const onDownloadAttachment = vi.fn();
+    render(
+      renderChat(
+        createProps({
+          messages: [
+            {
+              role: "assistant",
+              content: [
+                {
+                  type: "text",
+                  text: "输出文件在这里： /workspace/outbox/v1_仅第7页.pptx\nMEDIA",
+                },
+              ],
+              timestamp: 1,
+            },
+          ],
+          onDownloadAttachment,
+        }),
+      ),
+      container,
+    );
+
+    const downloadButton = container.querySelector<HTMLButtonElement>(".chat-message-file");
+    expect(downloadButton).not.toBeNull();
+    expect(downloadButton?.textContent).toContain("v1_仅第7页.pptx");
+    downloadButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    expect(onDownloadAttachment).toHaveBeenCalledWith("/workspace/outbox/v1_仅第7页.pptx");
+  });
+
   it("shows a new session button when aborting is unavailable", () => {
     const container = document.createElement("div");
     const onNewSession = vi.fn();
@@ -282,5 +313,55 @@ describe("chat view", () => {
     );
     expect(senderLabels).toContain("Iris");
     expect(senderLabels).toContain("Joaquin De Rojas");
+  });
+
+  it("hides live tool cards when thinking is off", () => {
+    const container = document.createElement("div");
+    render(
+      renderChat(
+        createProps({
+          showThinking: false,
+          toolMessages: [
+            {
+              role: "assistant",
+              toolCallId: "tool-1",
+              content: [
+                { type: "toolcall", name: "exec", arguments: { cmd: "ls" } },
+                { type: "toolresult", name: "exec", text: "ok" },
+              ],
+              timestamp: Date.now(),
+            },
+          ],
+        }),
+      ),
+      container,
+    );
+
+    expect(container.textContent).not.toContain("exec");
+  });
+
+  it("shows live tool cards when thinking is on", () => {
+    const container = document.createElement("div");
+    render(
+      renderChat(
+        createProps({
+          showThinking: true,
+          toolMessages: [
+            {
+              role: "assistant",
+              toolCallId: "tool-2",
+              content: [
+                { type: "toolcall", name: "exec", arguments: { cmd: "ls" } },
+                { type: "toolresult", name: "exec", text: "ok" },
+              ],
+              timestamp: Date.now(),
+            },
+          ],
+        }),
+      ),
+      container,
+    );
+
+    expect(container.textContent).toContain("exec");
   });
 });

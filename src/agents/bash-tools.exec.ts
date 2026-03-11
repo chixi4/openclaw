@@ -14,8 +14,8 @@ import { processGatewayAllowlist } from "./bash-tools.exec-host-gateway.js";
 import { executeNodeHostCommand } from "./bash-tools.exec-host-node.js";
 import {
   DEFAULT_MAX_OUTPUT,
-  DEFAULT_PATH,
   DEFAULT_PENDING_MAX_OUTPUT,
+  SANDBOX_DEFAULT_PATH,
   applyPathPrepend,
   applyShellPath,
   normalizeExecAsk,
@@ -374,7 +374,7 @@ export function createExecTool(
 
       const env = sandbox
         ? buildSandboxEnv({
-            defaultPath: DEFAULT_PATH,
+            defaultPath: SANDBOX_DEFAULT_PATH,
             paramsEnv: params.env,
             sandboxEnv: sandbox.env,
             containerWorkdir: containerWorkdir ?? sandbox.containerWorkdir,

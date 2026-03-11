@@ -77,6 +77,7 @@ export type ChatProps = {
   onAbort?: () => void;
   onQueueRemove: (id: string) => void;
   onNewSession: () => void;
+  onDownloadAttachment?: (mediaUrl: string) => void;
   onOpenSidebar?: (content: string) => void;
   onCloseSidebar?: () => void;
   onSplitRatioChange?: (ratio: number) => void;
@@ -163,6 +164,53 @@ function generateAttachmentId(): string {
   return `att-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
+function isImageAttachment(att: ChatAttachment): boolean {
+  return att.mimeType.startsWith("image/");
+}
+
+function formatAttachmentSize(sizeBytes: number): string {
+  if (sizeBytes < 1024) {
+    return `${sizeBytes} B`;
+  }
+  if (sizeBytes < 1024 * 1024) {
+    return `${(sizeBytes / 1024).toFixed(1)} KB`;
+  }
+  return `${(sizeBytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function readFileAsAttachment(file: File): Promise<ChatAttachment> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.addEventListener("error", () =>
+      reject(reader.error ?? new Error("failed to read file")),
+    );
+    reader.addEventListener("load", () => {
+      if (typeof reader.result !== "string") {
+        reject(new Error("failed to read file"));
+        return;
+      }
+      resolve({
+        id: generateAttachmentId(),
+        kind: file.type.startsWith("image/") ? "image" : "file",
+        dataUrl: reader.result,
+        fileName: file.name,
+        mimeType: file.type || "application/octet-stream",
+        sizeBytes: file.size,
+      });
+    });
+    reader.readAsDataURL(file);
+  });
+}
+
+async function appendFilesToAttachments(props: ChatProps, files: File[]) {
+  if (!props.onAttachmentsChange || files.length === 0) {
+    return;
+  }
+  const nextAttachments = await Promise.all(files.map(readFileAsAttachment));
+  const current = props.attachments ?? [];
+  props.onAttachmentsChange([...current, ...nextAttachments]);
+}
+
 function handlePaste(e: ClipboardEvent, props: ChatProps) {
   const items = e.clipboardData?.items;
   if (!items || !props.onAttachmentsChange) {
@@ -188,19 +236,7 @@ function handlePaste(e: ClipboardEvent, props: ChatProps) {
     if (!file) {
       continue;
     }
-
-    const reader = new FileReader();
-    reader.addEventListener("load", () => {
-      const dataUrl = reader.result as string;
-      const newAttachment: ChatAttachment = {
-        id: generateAttachmentId(),
-        dataUrl,
-        mimeType: file.type,
-      };
-      const current = props.attachments ?? [];
-      props.onAttachmentsChange?.([...current, newAttachment]);
-    });
-    reader.readAsDataURL(file);
+    void appendFilesToAttachments(props, [file]);
   }
 }
 
@@ -215,11 +251,29 @@ function renderAttachmentPreview(props: ChatProps) {
       ${attachments.map(
         (att) => html`
           <div class="chat-attachment">
-            <img
-              src=${att.dataUrl}
-              alt="Attachment preview"
-              class="chat-attachment__img"
-            />
+            ${
+              isImageAttachment(att)
+                ? html`
+                    <img
+                      src=${att.dataUrl}
+                      alt="Attachment preview"
+                      class="chat-attachment__img"
+                    />
+                  `
+                : html`
+                    <div class="chat-attachment__file">
+                      <div class="chat-attachment__file-icon">${icons.fileText}</div>
+                      <div class="chat-attachment__file-meta">
+                        <div class="chat-attachment__file-name" title=${att.fileName}>
+                          ${att.fileName}
+                        </div>
+                        <div class="chat-attachment__file-size">
+                          ${formatAttachmentSize(att.sizeBytes)}
+                        </div>
+                      </div>
+                    </div>
+                  `
+            }
             <button
               class="chat-attachment__remove"
               type="button"
@@ -251,10 +305,11 @@ export function renderChat(props: ChatProps) {
   };
 
   const hasAttachments = (props.attachments?.length ?? 0) > 0;
+  const fileInputId = `chat-upload-${props.sessionKey.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
   const composePlaceholder = props.connected
     ? hasAttachments
-      ? "Add a message or paste more images..."
-      : "Message (↩ to send, Shift+↩ for line breaks, paste images)"
+      ? "Add a message or attach more files..."
+      : "Message (↩ to send, Shift+↩ for line breaks, paste images or upload files)"
     : "Connect to the gateway to start chatting…";
 
   const splitRatio = props.splitRatio ?? 0.6;
@@ -295,6 +350,7 @@ export function renderChat(props: ChatProps) {
             return renderStreamingGroup(
               item.text,
               item.startedAt,
+              props.onDownloadAttachment,
               props.onOpenSidebar,
               assistantIdentity,
             );
@@ -302,6 +358,7 @@ export function renderChat(props: ChatProps) {
 
           if (item.kind === "group") {
             return renderMessageGroup(item, {
+              onDownloadAttachment: props.onDownloadAttachment,
               onOpenSidebar: props.onOpenSidebar,
               showReasoning,
               assistantName: props.assistantName,
@@ -384,7 +441,9 @@ export function renderChat(props: ChatProps) {
                       <div class="chat-queue__text">
                         ${
                           item.text ||
-                          (item.attachments?.length ? `Image (${item.attachments.length})` : "")
+                          (item.attachments?.length
+                            ? `Attachment (${item.attachments.length})`
+                            : "")
                         }
                       </div>
                       <button
@@ -459,6 +518,21 @@ export function renderChat(props: ChatProps) {
             ></textarea>
           </label>
           <div class="chat-compose__actions">
+            <input
+              id=${fileInputId}
+              type="file"
+              multiple
+              hidden
+              @change=${async (e: Event) => {
+                const input = e.target as HTMLInputElement;
+                const files = Array.from(input.files ?? []);
+                await appendFilesToAttachments(props, files);
+                input.value = "";
+              }}
+            />
+            <label class="btn chat-compose__attach" for=${fileInputId} aria-label="Attach files">
+              ${icons.paperclip} Attach
+            </label>
             <button
               class="btn"
               ?disabled=${!props.connected || (!canAbort && props.sending)}
@@ -532,7 +606,7 @@ function groupMessages(items: ChatItem[]): Array<ChatItem | MessageGroup> {
 function buildChatItems(props: ChatProps): Array<ChatItem | MessageGroup> {
   const items: ChatItem[] = [];
   const history = Array.isArray(props.messages) ? props.messages : [];
-  const tools = Array.isArray(props.toolMessages) ? props.toolMessages : [];
+  const tools = props.showThinking && Array.isArray(props.toolMessages) ? props.toolMessages : [];
   const historyStart = Math.max(0, history.length - CHAT_HISTORY_RENDER_LIMIT);
   if (historyStart > 0) {
     items.push({

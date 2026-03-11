@@ -1,3 +1,7 @@
+import {
+  extractToolResultMediaPaths,
+  filterToolResultMediaUrls,
+} from "../agents/pi-embedded-subscribe.tools.js";
 import { DEFAULT_HEARTBEAT_ACK_MAX_CHARS, stripHeartbeatToken } from "../auto-reply/heartbeat.js";
 import { normalizeVerboseLevel } from "../auto-reply/thinking.js";
 import { isSilentReplyText, SILENT_REPLY_TOKEN } from "../auto-reply/tokens.js";
@@ -131,6 +135,13 @@ function resolveMergedAssistantText(params: {
   return previousText;
 }
 
+function isBareMediaPlaceholder(text: string, mediaUrls?: string[]): boolean {
+  if ((mediaUrls?.length ?? 0) === 0) {
+    return false;
+  }
+  return /^MEDIA\s*:?\s*$/i.test(text.trim());
+}
+
 export type ChatRunEntry = {
   sessionKey: string;
   clientRunId: string;
@@ -199,6 +210,7 @@ export function createChatRunRegistry(): ChatRunRegistry {
 export type ChatRunState = {
   registry: ChatRunRegistry;
   buffers: Map<string, string>;
+  mediaUrls: Map<string, string[]>;
   deltaSentAt: Map<string, number>;
   /** Length of text at the time of the last broadcast, used to avoid duplicate flushes. */
   deltaLastBroadcastLen: Map<string, number>;
@@ -209,6 +221,7 @@ export type ChatRunState = {
 export function createChatRunState(): ChatRunState {
   const registry = createChatRunRegistry();
   const buffers = new Map<string, string>();
+  const mediaUrls = new Map<string, string[]>();
   const deltaSentAt = new Map<string, number>();
   const deltaLastBroadcastLen = new Map<string, number>();
   const abortedRuns = new Map<string, number>();
@@ -216,6 +229,7 @@ export function createChatRunState(): ChatRunState {
   const clear = () => {
     registry.clear();
     buffers.clear();
+    mediaUrls.clear();
     deltaSentAt.clear();
     deltaLastBroadcastLen.clear();
     abortedRuns.clear();
@@ -224,11 +238,45 @@ export function createChatRunState(): ChatRunState {
   return {
     registry,
     buffers,
+    mediaUrls,
     deltaSentAt,
     deltaLastBroadcastLen,
     abortedRuns,
     clear,
   };
+}
+
+function mergeUniqueMediaUrls(existing: string[], incoming: unknown): string[] {
+  if (!Array.isArray(incoming) || incoming.length === 0) {
+    return existing;
+  }
+  const merged = [...existing];
+  const seen = new Set(existing.map((value) => value.trim()).filter(Boolean));
+  for (const value of incoming) {
+    if (typeof value !== "string") {
+      continue;
+    }
+    const trimmed = value.trim();
+    if (!trimmed || seen.has(trimmed)) {
+      continue;
+    }
+    seen.add(trimmed);
+    merged.push(trimmed);
+  }
+  return merged;
+}
+
+function extractEventMediaUrls(evt: AgentEventPayload): string[] {
+  const explicitMediaUrls = Array.isArray(evt.data?.mediaUrls) ? evt.data.mediaUrls : [];
+  if (evt.stream !== "tool" || evt.data?.phase !== "result") {
+    return explicitMediaUrls;
+  }
+  const toolName = typeof evt.data?.name === "string" ? evt.data.name : undefined;
+  const toolMediaUrls = filterToolResultMediaUrls(
+    toolName,
+    extractToolResultMediaPaths(evt.data?.result),
+  );
+  return mergeUniqueMediaUrls(explicitMediaUrls, toolMediaUrls);
 }
 
 export type ToolEventRecipientRegistry = {
@@ -349,6 +397,7 @@ export function createAgentEventHandler({
     const cleanedText = stripInlineDirectiveTagsForDisplay(text).text;
     const cleanedDelta =
       typeof delta === "string" ? stripInlineDirectiveTagsForDisplay(delta).text : "";
+    const trackedMediaUrls = chatRunState.mediaUrls.get(clientRunId) ?? [];
     const previousText = chatRunState.buffers.get(clientRunId) ?? "";
     const mergedText = resolveMergedAssistantText({
       previousText,
@@ -359,6 +408,9 @@ export function createAgentEventHandler({
       return;
     }
     chatRunState.buffers.set(clientRunId, mergedText);
+    if (isBareMediaPlaceholder(mergedText, trackedMediaUrls)) {
+      return;
+    }
     if (isSilentReplyText(mergedText, SILENT_REPLY_TOKEN)) {
       return;
     }
@@ -399,6 +451,7 @@ export function createAgentEventHandler({
     const bufferedText = stripInlineDirectiveTagsForDisplay(
       chatRunState.buffers.get(clientRunId) ?? "",
     ).text.trim();
+    const mediaUrls = chatRunState.mediaUrls.get(clientRunId) ?? [];
     const normalizedHeartbeatText = normalizeHeartbeatChatFinalText({
       runId: clientRunId,
       sourceRunId,
@@ -414,6 +467,7 @@ export function createAgentEventHandler({
     );
     if (
       !text ||
+      isBareMediaPlaceholder(text, mediaUrls) ||
       shouldSuppressSilent ||
       shouldSuppressSilentLeadFragment ||
       shouldSuppressHeartbeatStreaming
@@ -456,12 +510,14 @@ export function createAgentEventHandler({
     const bufferedText = stripInlineDirectiveTagsForDisplay(
       chatRunState.buffers.get(clientRunId) ?? "",
     ).text.trim();
+    const mediaUrls = chatRunState.mediaUrls.get(clientRunId) ?? [];
     const normalizedHeartbeatText = normalizeHeartbeatChatFinalText({
       runId: clientRunId,
       sourceRunId,
       text: bufferedText,
     });
-    const text = normalizedHeartbeatText.text.trim();
+    const rawText = normalizedHeartbeatText.text.trim();
+    const text = isBareMediaPlaceholder(rawText, mediaUrls) ? "" : rawText;
     const shouldSuppressSilent =
       normalizedHeartbeatText.suppress || isSilentReplyText(text, SILENT_REPLY_TOKEN);
     // Flush any throttled delta so streaming clients receive the complete text
@@ -471,6 +527,7 @@ export function createAgentEventHandler({
     flushBufferedChatDeltaIfNeeded(sessionKey, clientRunId, sourceRunId, seq);
     chatRunState.deltaLastBroadcastLen.delete(clientRunId);
     chatRunState.buffers.delete(clientRunId);
+    chatRunState.mediaUrls.delete(clientRunId);
     chatRunState.deltaSentAt.delete(clientRunId);
     if (jobState === "done") {
       const payload = {
@@ -480,10 +537,11 @@ export function createAgentEventHandler({
         state: "final" as const,
         ...(stopReason && { stopReason }),
         message:
-          text && !shouldSuppressSilent
+          (text && !shouldSuppressSilent) || mediaUrls.length > 0
             ? {
                 role: "assistant",
-                content: [{ type: "text", text }],
+                content: text && !shouldSuppressSilent ? [{ type: "text", text }] : [],
+                ...(mediaUrls.length > 0 ? { mediaUrls } : {}),
                 timestamp: Date.now(),
               }
             : undefined,
@@ -596,6 +654,14 @@ export function createAgentEventHandler({
       if (!isToolEvent || toolVerbose !== "off") {
         nodeSendToSession(sessionKey, "agent", isToolEvent ? toolPayload : agentPayload);
       }
+      const eventMediaUrls = extractEventMediaUrls(evt);
+      if (eventMediaUrls.length > 0) {
+        const existingMediaUrls = chatRunState.mediaUrls.get(clientRunId) ?? [];
+        chatRunState.mediaUrls.set(
+          clientRunId,
+          mergeUniqueMediaUrls(existingMediaUrls, eventMediaUrls),
+        );
+      }
       if (!isAborted && evt.stream === "assistant" && typeof evt.data?.text === "string") {
         emitChatDelta(sessionKey, clientRunId, evt.runId, evt.seq, evt.data.text, evt.data.delta);
       } else if (!isAborted && (lifecyclePhase === "end" || lifecyclePhase === "error")) {
@@ -631,6 +697,7 @@ export function createAgentEventHandler({
         chatRunState.abortedRuns.delete(clientRunId);
         chatRunState.abortedRuns.delete(evt.runId);
         chatRunState.buffers.delete(clientRunId);
+        chatRunState.mediaUrls.delete(clientRunId);
         chatRunState.deltaSentAt.delete(clientRunId);
         if (chatLink) {
           chatRunState.registry.remove(evt.runId, clientRunId, sessionKey);

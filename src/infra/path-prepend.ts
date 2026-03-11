@@ -1,5 +1,3 @@
-import path from "node:path";
-
 /**
  * Find the actual key used for PATH in the env object.
  * On Windows, `process.env` stores it as `Path` (not `PATH`),
@@ -37,12 +35,28 @@ export function normalizePathPrepend(entries?: string[]) {
   return normalized;
 }
 
+function looksLikeWindowsPath(value: string) {
+  return /^[A-Za-z]:[\\/]/.test(value.trim());
+}
+
+function resolvePathDelimiter(existing: string | undefined, prepend: string[]) {
+  const current = existing ?? "";
+  if (current.includes(";")) {
+    return ";";
+  }
+  if (current.includes(":")) {
+    return ":";
+  }
+  return prepend.some(looksLikeWindowsPath) ? ";" : ":";
+}
+
 export function mergePathPrepend(existing: string | undefined, prepend: string[]) {
   if (prepend.length === 0) {
     return existing;
   }
+  const delimiter = resolvePathDelimiter(existing, prepend);
   const partsExisting = (existing ?? "")
-    .split(path.delimiter)
+    .split(delimiter)
     .map((part) => part.trim())
     .filter(Boolean);
   const merged: string[] = [];
@@ -54,7 +68,7 @@ export function mergePathPrepend(existing: string | undefined, prepend: string[]
     seen.add(part);
     merged.push(part);
   }
-  return merged.join(path.delimiter);
+  return merged.join(delimiter);
 }
 
 export function applyPathPrepend(
